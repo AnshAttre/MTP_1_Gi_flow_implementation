@@ -194,6 +194,28 @@ should differ. These scores should only be compared with baselines computed
 from the same data path and split, not with results that use different
 preprocessing or recording sources.
 
+### RTX 4050 pilot (seed 0)
+
+A bounded one-seed pilot used 1,000 windows per participant, the held-out
+participants 7 / 10 / 15, and the raw-MAT loader path (no added band-pass or
+resampling). Both runs used the same masks, split, source, and training options.
+They early-stopped after five epochs without validation improvement; the best
+validation checkpoint for each was at its first check (epoch 0).
+
+| Model | Pooled NMSE | PCC | Subject-mean NMSE | Notes |
+|---|---:|---:|---:|---|
+| GiFlow GCN control | 0.9435 | 0.3031 | 0.8805 | |
+| Coordinate-aware token flow | 0.9574 | 0.2245 | 0.9274 | 495,193 trainable parameters vs. 164,225 |
+| KNN baseline | 0.8623 | 0.3739 | — | Same split and evaluation masks |
+
+This pilot does **not** show an improvement from the token architecture: it
+slightly trails the GCN control and both learned models trail KNN. Since the
+best checkpoints occurred at the initial validation check, treat this as a
+training/tuning diagnostic, not a conclusive architecture comparison. The
+single seed and unfiltered raw-MAT path also limit generalization. A fair
+follow-up should first address optimization/validation behavior, then run
+multiple seeds and compare per-subject metrics under the intended preprocessing.
+
 ## Metrics
 
 Evaluation scores artificially hidden entries only. The primary metrics are
