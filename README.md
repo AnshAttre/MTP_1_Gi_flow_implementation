@@ -109,6 +109,7 @@ flowchart LR
 | Eq. (14) ST propagation | `layers.py::SpatioTemporalPropagation` |
 | Eq. (15) output head | `giflow/models/vector_field.py` |
 | Euler sampling, 20 steps | `GiFlow.impute` |
+| Coordinate-aware token flow | `giflow/models/channel_token.py::ChannelTokenFlow` |
 | Point / block missing (Sec. 4) | `giflow/data/masking.py` |
 | Synthetic data (Sec. 4.1) | `giflow/data/synthetic.py` |
 | Appendix C.3 protocol | `giflow/train.py` |
@@ -147,6 +148,51 @@ adaptation. It is SRGDiff-inspired, not a reproduction of SRGDiff.
 Use `--variant srg_flow`; `--srg-lambda-res` and `--srg-lambda-smm` default to
 the paper's 1.0 and 0.01 weighting values. The original `giflow` variant stays
 available as the control.
+
+## Coordinate-Aware Token Flow
+
+The `channel-token` architecture replaces the GCN/message-passing velocity
+backbone with a Transformer over continuous channel-time EEG patches. It does
+not use an LLM or discrete word tokens. At 200 Hz, the default 25-sample patch
+is 125 ms; tokens are serialized in coarse-time-then-channel order.
+
+An encoder receives observed patch values together with the per-sample
+conditioning mask. A separate flow decoder self-attends over the current noisy
+state, then cross-attends to the encoded observations. Both paths apply 4D RoPE
+to attention queries and keys using the electrode's 3D scalp coordinates and
+the patch's coarse-time index. Coordinates stay attached to missing electrodes.
+Datasets must provide standard 3D electrode coordinates; preprocessing and
+normalization remain on the existing data path.
+
+For an architecture-only comparison, both variants use the same flow-matching
+loss, masks, seeded data-loader order, sampled flow times, and GiFlow source.
+The token model uses a frozen GiFlow source model with the same prior settings
+and filtering-factor fit as the GCN control. Example held-out-subject runs on
+the same bounded data selection, preprocessing, three seeds, and source:
+
+```bash
+common=(
+  --dataset seed4 --seed-root data/seed4/eeg_raw_data
+  --split-mode subject --max-windows-per-subject 3000
+  --window 100 --stride 100 --missing channel --rho 0.5
+  --train-channel-drop-prob 0.5 --train-keep-range 1 1
+  --lr 0.0001 --weight-decay 0.0005 --dropout 0.3
+  --hidden 64 --layers 4 --tau-epochs 20 --euler-steps 10
+  --epochs 50 --patience 8 --batch-size 32
+  --device cuda --seeds 3 --seed0 0
+)
+python scripts/run.py "${common[@]}" --variant giflow \
+  --out runs/paired_giflow
+python scripts/run.py "${common[@]}" --variant channel-token \
+  --token-patch-size 25 --token-heads 4 --out runs/paired_channel_token
+```
+
+The selected training layout is fixed per seed in evaluation; each run records
+per-participant NMSE, making paired differences and seed variability visible.
+Use identical command options for both runs; only architecture and output path
+should differ. These scores should only be compared with baselines computed
+from the same data path and split, not with results that use different
+preprocessing or recording sources.
 
 ## Metrics
 

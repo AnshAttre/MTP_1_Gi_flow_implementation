@@ -203,7 +203,9 @@ def random_subset_mask(
 
     if generator is not None and generator.device.type != mask.device.type:
         generator = None
-    p = torch.empty(mask.shape[0], 1, 1, device=mask.device).uniform_(*keep_ratio_range)
+    p = torch.empty(mask.shape[0], 1, 1, device=mask.device).uniform_(
+        *keep_ratio_range, generator=generator
+    )
     keep = (torch.rand(mask.shape, device=mask.device, generator=generator) < p).float()
     if channel_drop_prob > 0:
         channel_keep = (

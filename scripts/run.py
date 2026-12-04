@@ -100,7 +100,10 @@ def parse_args(argv=None):
     p.add_argument("--tau-epochs", type=int, default=100)
     p.add_argument("--euler-steps", type=int, default=20)
     p.add_argument("--architecture", choices=["giflow", "channel-token"], default=None)
-    p.add_argument("--token-patch-size", type=int, default=10)
+    p.add_argument("--token-patch-size", type=int, default=25,
+                   help="EEG patch width in samples (25 = 125 ms at 200 Hz)")
+    p.add_argument("--token-heads", type=int, default=4,
+                   help="attention heads for the coordinate-aware token architecture")
     p.add_argument("--preservation-weight", type=float, default=0.1,
                    help="weight of the loss preserving conditioned values")
     p.add_argument("--srg-lambda-res", type=float, default=1.0,
@@ -111,8 +114,6 @@ def parse_args(argv=None):
                    help="restore conditioned values after every Euler update")
     p.add_argument("--train-channel-drop-prob", type=float, default=0.0,
                    help="probability of hiding each electrode during training")
-    p.add_argument("--train-token-rho-min", type=float, default=0.1)
-    p.add_argument("--train-token-rho-max", type=float, default=0.9)
     p.add_argument("--train-keep-range", type=float, nargs=2, default=(0.3, 0.9),
                    metavar=("LO", "HI"),
                    help="fraction of visible entries kept as conditioning during "
@@ -360,6 +361,8 @@ def main(argv=None):
         if args.train_reveal_eval:
             reveal_eval_in_training(splits[0])
 
+        variant_cfg = VARIANTS[args.variant].copy()
+        architecture = args.architecture or variant_cfg.pop("architecture", "giflow")
         cfg = TrainConfig(
             lr=args.lr,
             weight_decay=args.weight_decay,
@@ -380,8 +383,8 @@ def main(argv=None):
             train_layout_prob=args.train_layout_prob,
             regression_control=args.regression_control,
             adapt_cov_temp=args.adapt_cov,
-            train_token_rho_range=(args.train_token_rho_min, args.train_token_rho_max),
-            architecture=(args.architecture or VARIANTS[args.variant].get("architecture", "giflow")),
+            token_heads=args.token_heads,
+            architecture=architecture,
             token_patch_size=args.token_patch_size,
             train_keep_range=tuple(args.train_keep_range),
             tau_epochs=args.tau_epochs,
@@ -403,7 +406,7 @@ def main(argv=None):
             device=args.device,
             threads=args.threads,
             out_dir=str(out_root / ("seed%d" % seed)),
-            **VARIANTS[args.variant],
+            **variant_cfg,
         )
         fit_args = (
             bundles[0].x, graphs["adj_s"], graphs["lap_s"], graphs["lap_t"],

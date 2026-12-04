@@ -386,20 +386,43 @@ def _covariance_by_group(train_ds, max_windows):
     return {g: t / np.maximum(c, 1.0) for g, (t, c) in sums.items()}
 
 
-def make_loaders(train_ds, val_ds, test_ds, batch_size: int = 32, num_workers: int = 0):
+def make_loaders(
+    train_ds,
+    val_ds,
+    test_ds,
+    batch_size: int = 32,
+    num_workers: int = 0,
+    seed: int | None = None,
+):
     kw = dict(num_workers=num_workers, pin_memory=False)
+    generator = None if seed is None else torch.Generator().manual_seed(seed)
     if isinstance(train_ds, ConcatDataset):
         weights = torch.cat([
             torch.full((len(dataset),), 1.0 / max(len(dataset), 1))
             for dataset in train_ds.datasets
         ])
-        sampler = WeightedRandomSampler(weights, num_samples=len(train_ds), replacement=True)
+        sampler = WeightedRandomSampler(
+            weights,
+            num_samples=len(train_ds),
+            replacement=True,
+            generator=generator,
+        )
         train_loader = DataLoader(
-            train_ds, batch_size=batch_size, sampler=sampler, drop_last=False, **kw
+            train_ds,
+            batch_size=batch_size,
+            sampler=sampler,
+            drop_last=False,
+            generator=generator,
+            **kw,
         )
     else:
         train_loader = DataLoader(
-            train_ds, batch_size=batch_size, shuffle=True, drop_last=False, **kw
+            train_ds,
+            batch_size=batch_size,
+            shuffle=True,
+            drop_last=False,
+            generator=generator,
+            **kw,
         )
     return (
         train_loader,

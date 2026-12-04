@@ -5,8 +5,7 @@ import math
 
 import torch
 import torch.nn as nn
-
-from .giflow import EMA
+import torch.nn.functional as F
 
 
 def sinusoidal_embedding(values: torch.Tensor, dim: int) -> torch.Tensor:
@@ -21,8 +20,144 @@ def sinusoidal_embedding(values: torch.Tensor, dim: int) -> torch.Tensor:
     return torch.cat((angles.sin(), angles.cos()), dim=-1)
 
 
+def apply_4d_rotary_embedding(
+    values: torch.Tensor,
+    positions: torch.Tensor,
+    theta: float = 10000.0,
+) -> torch.Tensor:
+    """Rotate attention features independently by electrode xyz and coarse time."""
+    head_dim = values.shape[-1]
+    rotary_dim = (head_dim // 8) * 8
+    if rotary_dim == 0:
+        raise ValueError("attention head dimension must be at least 8 for 4D RoPE")
+    if positions.shape[-1] != 4:
+        raise ValueError("4D RoPE positions must end with (x, y, z, time)")
+
+    axis_dim = rotary_dim // 4
+    pair_count = axis_dim // 2
+    result = values.clone()
+    frequencies = torch.arange(pair_count, device=values.device, dtype=torch.float32)
+    frequencies = theta ** (-frequencies / max(pair_count, 1))
+    for axis in range(4):
+        start = axis * axis_dim
+        end = start + axis_dim
+        component = values[..., start:end].float().reshape(
+            *values.shape[:-1], pair_count, 2
+        )
+        angle = positions[..., axis].float().unsqueeze(1).unsqueeze(-1)
+        angle = angle * frequencies.view(1, 1, 1, pair_count)
+        even, odd = component.unbind(dim=-1)
+        rotated = torch.stack(
+            (even * angle.cos() - odd * angle.sin(),
+             even * angle.sin() + odd * angle.cos()),
+            dim=-1,
+        ).flatten(-2)
+        result[..., start:end] = rotated.to(dtype=values.dtype)
+    return result
+
+
+class RotaryAttention(nn.Module):
+    def __init__(self, hidden: int, heads: int, dropout: float):
+        super().__init__()
+        if hidden % heads:
+            raise ValueError("hidden dimension must be divisible by attention heads")
+        if hidden // heads < 8:
+            raise ValueError("each attention head needs at least 8 features for 4D RoPE")
+        self.heads = heads
+        self.head_dim = hidden // heads
+        self.dropout = float(dropout)
+        self.query = nn.Linear(hidden, hidden)
+        self.key_value = nn.Linear(hidden, 2 * hidden)
+        self.output = nn.Linear(hidden, hidden)
+
+    def forward(
+        self,
+        query: torch.Tensor,
+        query_positions: torch.Tensor,
+        context: torch.Tensor,
+        context_positions: torch.Tensor,
+        context_valid: torch.Tensor,
+    ) -> torch.Tensor:
+        batch, query_length, hidden = query.shape
+        context_length = context.shape[1]
+        q = self.query(query).reshape(
+            batch, query_length, self.heads, self.head_dim
+        ).transpose(1, 2)
+        key_value = self.key_value(context).reshape(
+            batch, context_length, 2, self.heads, self.head_dim
+        ).permute(2, 0, 3, 1, 4)
+        k, v = key_value.unbind(dim=0)
+        q = apply_4d_rotary_embedding(q, query_positions)
+        k = apply_4d_rotary_embedding(k, context_positions)
+        attended = F.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            attn_mask=context_valid[:, None, None, :],
+            dropout_p=self.dropout if self.training else 0.0,
+        )
+        attended = attended.transpose(1, 2).reshape(batch, query_length, hidden)
+        return self.output(attended)
+
+
+class TokenEncoderBlock(nn.Module):
+    def __init__(self, hidden: int, heads: int, dropout: float):
+        super().__init__()
+        self.attention_norm = nn.LayerNorm(hidden)
+        self.attention = RotaryAttention(hidden, heads, dropout)
+        self.feedforward_norm = nn.LayerNorm(hidden)
+        self.feedforward = nn.Sequential(
+            nn.Linear(hidden, hidden * 4),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden * 4, hidden),
+            nn.Dropout(dropout),
+        )
+
+    def forward(self, tokens, positions, valid):
+        normalized = self.attention_norm(tokens)
+        tokens = tokens + self.attention(
+            normalized, positions, normalized, positions, valid
+        )
+        tokens = tokens + self.feedforward(self.feedforward_norm(tokens))
+        return tokens * valid.unsqueeze(-1)
+
+
+class TokenDecoderBlock(nn.Module):
+    def __init__(self, hidden: int, heads: int, dropout: float):
+        super().__init__()
+        self.self_norm = nn.LayerNorm(hidden)
+        self.self_attention = RotaryAttention(hidden, heads, dropout)
+        self.cross_query_norm = nn.LayerNorm(hidden)
+        self.cross_context_norm = nn.LayerNorm(hidden)
+        self.cross_attention = RotaryAttention(hidden, heads, dropout)
+        self.feedforward_norm = nn.LayerNorm(hidden)
+        self.feedforward = nn.Sequential(
+            nn.Linear(hidden, hidden * 4),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden * 4, hidden),
+            nn.Dropout(dropout),
+        )
+
+    def forward(self, tokens, positions, valid, condition, condition_valid):
+        normalized = self.self_norm(tokens)
+        tokens = tokens + self.self_attention(
+            normalized, positions, normalized, positions, valid
+        )
+        tokens = tokens + self.cross_attention(
+            self.cross_query_norm(tokens),
+            positions,
+            self.cross_context_norm(condition),
+            positions,
+            condition_valid,
+        )
+        tokens = tokens + self.feedforward(self.feedforward_norm(tokens))
+        return tokens * valid.unsqueeze(-1)
+
+
 class ChannelTokenFlow(nn.Module):
-    """Rectified flow over channel-window tokens ordered as (time, channels)."""
+    """Rectified flow over coordinate-aware channel-window EEG tokens."""
 
     def __init__(
         self,
@@ -35,90 +170,162 @@ class ChannelTokenFlow(nn.Module):
         super().__init__()
         if patch_size <= 0:
             raise ValueError("patch_size must be positive")
+        if layers <= 0:
+            raise ValueError("layers must be positive")
+        if hidden % 2:
+            raise ValueError("hidden dimension must be even for the flow-time embedding")
+        if hidden % heads:
+            raise ValueError("hidden dimension must be divisible by attention heads")
+        if hidden // heads < 8:
+            raise ValueError("each attention head needs at least 8 features for 4D RoPE")
         self.patch_size = int(patch_size)
         self.hidden = hidden
-        self.patch_embed = nn.Sequential(
+        self.condition_embed = nn.Sequential(
+            nn.Linear(2 * patch_size, hidden), nn.GELU(), nn.Linear(hidden, hidden)
+        )
+        self.state_embed = nn.Sequential(
             nn.Linear(patch_size, hidden), nn.GELU(), nn.Linear(hidden, hidden)
         )
-        self.position_proj = nn.Linear(64 + 16, hidden)
-        self.mask_embed = nn.Embedding(3, hidden)
-        self.time_embed = nn.Sequential(nn.Linear(1, hidden), nn.SiLU(), nn.Linear(hidden, hidden))
-        encoder_layer = nn.TransformerEncoderLayer(
-            d_model=hidden,
-            nhead=heads,
-            dim_feedforward=hidden * 4,
-            dropout=dropout,
-            activation="gelu",
-            batch_first=True,
-            norm_first=True,
+        self.mask_embed = nn.Embedding(4, hidden)
+        self.time_embed = nn.Sequential(
+            nn.Linear(hidden, hidden), nn.SiLU(), nn.Linear(hidden, hidden)
         )
-        self.encoder = nn.TransformerEncoder(encoder_layer, num_layers=layers)
-        self.decoder = nn.TransformerEncoder(encoder_layer, num_layers=layers)
-        self.out_proj = nn.Sequential(nn.Linear(hidden, hidden), nn.GELU(), nn.Linear(hidden, patch_size))
+        self.encoder = nn.ModuleList(
+            [TokenEncoderBlock(hidden, heads, dropout) for _ in range(layers)]
+        )
+        self.decoder = nn.ModuleList(
+            [TokenDecoderBlock(hidden, heads, dropout) for _ in range(layers)]
+        )
+        self.out_proj = nn.Sequential(
+            nn.LayerNorm(hidden), nn.Linear(hidden, hidden), nn.GELU(),
+            nn.Linear(hidden, patch_size),
+        )
 
-    def _patches(self, x: torch.Tensor):
-        b, n, r = x.shape
-        if r % self.patch_size:
+    def _patches(self, x: torch.Tensor) -> tuple[torch.Tensor, int]:
+        batch, channels, samples = x.shape
+        if samples % self.patch_size:
             raise ValueError("window length must be divisible by patch_size")
-        patches = r // self.patch_size
-        # (B, patches, channels, patch_size) -> raster (B, patches*channels, patch_size)
-        x = x.reshape(b, n, patches, self.patch_size)
-        x = x.permute(0, 2, 1, 3).reshape(b, patches * n, self.patch_size)
+        patches = samples // self.patch_size
+        x = x.reshape(batch, channels, patches, self.patch_size)
+        x = x.permute(0, 2, 1, 3).reshape(
+            batch, patches * channels, self.patch_size
+        )
         return x, patches
 
-    def _patch_mask(self, mask: torch.Tensor):
-        b, n, r = mask.shape
-        patches = r // self.patch_size
-        return mask.reshape(b, n, patches, self.patch_size).any(dim=-1).permute(0, 2, 1).reshape(b, patches * n)
-
-    def _token_positions(self, positions: torch.Tensor | None, n: int, patches: int, device, dtype):
-        b = positions.shape[0] if positions is not None else 1
+    def _token_positions(
+        self,
+        positions: torch.Tensor | None,
+        batch: int,
+        channels: int,
+        patches: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
         if positions is None:
-            positions = torch.zeros((b, n, 3), device=device, dtype=dtype)
-        spatial = torch.cat((
-            sinusoidal_embedding(positions[..., 0], 22),
-            sinusoidal_embedding(positions[..., 1], 22),
-            sinusoidal_embedding(positions[..., 2], 20),
-        ), dim=-1)
-        spatial = spatial[:, None, :, :].expand(b, patches, n, 64).reshape(b, patches * n, 64)
-        time_index = torch.arange(patches, device=device, dtype=dtype).view(1, patches, 1)
-        time = sinusoidal_embedding(time_index.expand(b, patches, 1), 16).reshape(b, patches, 16)
-        time = time[:, :, None, :].expand(b, patches, n, 16).reshape(b, patches * n, 16)
-        return torch.cat((spatial, time), dim=-1)
+            raise ValueError(
+                "channel-token architecture requires 3D electrode coordinates"
+            )
+        if positions.ndim == 2:
+            positions = positions.unsqueeze(0).expand(batch, -1, -1)
+        if positions.shape != (batch, channels, 3):
+            raise ValueError("positions must have shape (batch, channels, 3)")
+        if not torch.isfinite(positions).all():
+            raise ValueError("electrode coordinates must be finite")
+        positions = positions.to(device=device, dtype=dtype)
 
-    def forward(self, x_t, x_cond, cond_mask, target_mask, flow_time, positions=None, node_mask=None):
+        # Dataset coordinates are unit-normalized; map each spatial axis to
+        # the same 0..50 bin range used by the paper's 4D RoPE.
+        spatial = (positions + 1.0) * 25.0
+        spatial = spatial[:, None, :, :].expand(-1, patches, -1, -1)
+        time = torch.arange(patches, device=device, dtype=dtype)
+        time = time.view(1, patches, 1, 1).expand(batch, -1, channels, -1)
+        coordinates = torch.cat((spatial, time), dim=-1)
+        return coordinates.reshape(batch, patches * channels, 4)
+
+    def forward(
+        self,
+        x_t: torch.Tensor,
+        x_cond: torch.Tensor,
+        cond_mask: torch.Tensor,
+        target_mask: torch.Tensor,
+        flow_time: torch.Tensor,
+        positions: torch.Tensor | None = None,
+        node_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         x_tokens, patches = self._patches(x_t)
         cond_tokens, _ = self._patches(x_cond)
-        visible = self._patch_mask(cond_mask).long()
-        target = self._patch_mask(target_mask).long()
-        mask_state = torch.clamp(visible + target, max=2)
-        n = x_t.shape[1]
-        position = self._token_positions(positions, n, patches, x_t.device, x_t.dtype)
-        if position.shape[0] == 1 and x_t.shape[0] > 1:
-            position = position.expand(x_t.shape[0], -1, -1)
-        h = self.patch_embed(x_tokens) + self.position_proj(position) + self.mask_embed(mask_state)
-        if node_mask is not None:
-            node = node_mask[:, None, :, None].expand(-1, patches, -1, 1).reshape(-1, patches * n, 1)
-            key_padding_mask = node[:, :, 0].eq(0)
+        mask_tokens, _ = self._patches(cond_mask)
+        target_tokens, _ = self._patches(target_mask)
+        batch, channels, _ = x_t.shape
+        token_positions = self._token_positions(
+            positions, batch, channels, patches, x_t.device, x_t.dtype
+        )
+        if node_mask is None:
+            node_valid = torch.ones(
+                batch, channels, device=x_t.device, dtype=torch.bool
+            )
         else:
-            key_padding_mask = None
-        h = h + self.time_embed(flow_time[:, None, None].to(x_t.dtype)).expand(-1, h.shape[1], -1)
-        latent = self.encoder(h, src_key_padding_mask=key_padding_mask)
-        decoded = self.decoder(latent, src_key_padding_mask=key_padding_mask)
-        velocity = self.out_proj(decoded)
-        return self._unpatch(velocity, x_t.shape[1])
+            node_valid = node_mask.to(device=x_t.device).bool()
+            if node_valid.shape != (batch, channels):
+                raise ValueError("node_mask must have shape (batch, channels)")
+        token_valid = node_valid[:, None, :].expand(-1, patches, -1).reshape(
+            batch, patches * channels
+        )
 
-    def _unpatch(self, tokens, channels):
-        b, length, patch_size = tokens.shape
+        visible = mask_tokens.sum(dim=-1) > 0
+        targeted = target_tokens.sum(dim=-1) > 0
+        mask_state = visible.long() + 2 * targeted.long()
+        condition_input = torch.cat((cond_tokens, mask_tokens), dim=-1)
+        condition = self.condition_embed(condition_input)
+        condition = condition + self.mask_embed(visible.long())
+        condition = condition * token_valid.unsqueeze(-1)
+        for layer in self.encoder:
+            condition = layer(condition, token_positions, token_valid)
+
+        noisy = self.state_embed(x_tokens) + self.mask_embed(mask_state)
+        time_features = self.time_embed(
+            sinusoidal_embedding(flow_time.to(dtype=x_t.dtype), self.hidden)
+        )
+        noisy = noisy + time_features[:, None, :]
+        noisy = noisy * token_valid.unsqueeze(-1)
+        for layer in self.decoder:
+            noisy = layer(noisy, token_positions, token_valid, condition, token_valid)
+
+        velocity = self.out_proj(noisy) * token_valid.unsqueeze(-1)
+        return self._unpatch(velocity, channels)
+
+    def _unpatch(self, tokens: torch.Tensor, channels: int) -> torch.Tensor:
+        batch, length, patch_size = tokens.shape
         patches = length // channels
-        tokens = tokens.reshape(b, patches, channels, patch_size)
-        return tokens.permute(0, 2, 1, 3).reshape(b, channels, patches * patch_size)
+        tokens = tokens.reshape(batch, patches, channels, patch_size)
+        return tokens.permute(0, 2, 1, 3).reshape(
+            batch, channels, patches * patch_size
+        )
 
-    def loss(self, x_true, cond_mask, target_mask, timestamps=None, node_mask=None, positions=None, return_components=False):
-        b = x_true.shape[0]
+    def loss(
+        self,
+        x_true: torch.Tensor,
+        cond_mask: torch.Tensor,
+        target_mask: torch.Tensor,
+        timestamps: torch.Tensor | None = None,
+        node_mask: torch.Tensor | None = None,
+        positions: torch.Tensor | None = None,
+        return_components: bool = False,
+        source: torch.Tensor | None = None,
+        preservation_weight: float = 0.1,
+        generator: torch.Generator | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        batch = x_true.shape[0]
         x_cond = x_true * cond_mask
-        x0 = torch.randn_like(x_true)
-        flow_time = torch.rand(b, device=x_true.device)
+        x0 = torch.randn_like(x_true) if source is None else source
+        if x0.shape != x_true.shape:
+            raise ValueError("source must have the same shape as x_true")
+        flow_time = torch.rand(
+            batch,
+            device=x_true.device,
+            dtype=x_true.dtype,
+            generator=generator,
+        )
         t = flow_time[:, None, None]
         x_t = (1.0 - t) * x0 + t * x_true
         target_velocity = x_true - x0
@@ -128,11 +335,10 @@ class ChannelTokenFlow(nn.Module):
         target = target_mask.to(dtype=x_true.dtype)
         denom = target.sum().clamp_min(1.0)
         flow_loss = (((predicted_velocity - target_velocity) * target) ** 2).sum() / denom
-
         endpoint = x_t + (1.0 - t) * predicted_velocity
         cond_denom = cond_mask.sum().clamp_min(1.0)
         preservation_loss = (((endpoint - x_true) * cond_mask) ** 2).sum() / cond_denom
-        total = flow_loss + 0.1 * preservation_loss
+        total = flow_loss + preservation_weight * preservation_loss
         components = {
             "flow_loss": flow_loss,
             "preservation_loss": preservation_loss,
@@ -142,15 +348,38 @@ class ChannelTokenFlow(nn.Module):
         return (total, components) if return_components else total
 
     @torch.no_grad()
-    def impute(self, x_true, cond_mask, n_steps=20, timestamps=None, node_mask=None, positions=None):
+    def impute(
+        self,
+        x_true: torch.Tensor,
+        cond_mask: torch.Tensor,
+        n_steps: int = 20,
+        timestamps: torch.Tensor | None = None,
+        node_mask: torch.Tensor | None = None,
+        positions: torch.Tensor | None = None,
+        source: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if n_steps < 1:
+            raise ValueError("n_steps must be positive")
         x_cond = x_true * cond_mask
         target_mask = 1.0 - cond_mask
         if node_mask is not None:
             target_mask = target_mask * node_mask[:, :, None]
-        x = torch.randn_like(x_true)
+        if source is None:
+            x = torch.randn_like(x_true)
+        else:
+            if source.shape != x_true.shape:
+                raise ValueError("source must have the same shape as x_true")
+            x = source.clone()
         for step in range(n_steps):
-            flow_time = torch.full((x.shape[0],), step / max(n_steps - 1, 1), device=x.device)
-            velocity = self.forward(x, x_cond, cond_mask, target_mask, flow_time, positions, node_mask)
+            flow_time = torch.full(
+                (x.shape[0],),
+                step / n_steps,
+                device=x.device,
+                dtype=x.dtype,
+            )
+            velocity = self.forward(
+                x, x_cond, cond_mask, target_mask, flow_time, positions, node_mask
+            )
             x = x + velocity * (1.0 / n_steps)
         result = torch.where(cond_mask > 0, x_cond, x)
         if node_mask is not None:

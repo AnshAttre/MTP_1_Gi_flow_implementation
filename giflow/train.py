@@ -16,8 +16,9 @@ import numpy as np
 import torch
 
 from .data.dataset import make_loaders
-from .data.masking import random_subset_mask, random_token_subset_mask
+from .data.masking import random_subset_mask
 from .metrics import MetricAccumulator
+from .models.channel_token import ChannelTokenFlow
 from .models.giflow import EMA, GiFlow
 from .models.prior import optimize_filtering_factors
 
@@ -69,7 +70,7 @@ class TrainConfig:
     use_srg_guidance: bool = False
     srg_lambda_res: float = 1.0
     architecture: str = "giflow"
-    token_patch_size: int = 10
+    token_patch_size: int = 25
     srg_lambda_smm: float = 0.01
     # training-time extra masking so the model predicts instead of copying
     train_keep_range: tuple = (0.3, 0.9)
@@ -77,7 +78,7 @@ class TrainConfig:
     train_layout_prob: float = 0.0        # per window: hide exactly the eval electrodes
     regression_control: bool = False      # same network as a one-step residual regressor
     adapt_cov_temp: float = 0.0           # >0: per-participant covariance source at test
-    train_token_rho_range: tuple = (0.1, 0.9)
+    token_heads: int = 4
     # misc
     seed: int = 0
     device: str = "cpu"
@@ -216,7 +217,9 @@ def score_ensemble(models, splits, scaler, cfg: TrainConfig, device: str,
     """Test metrics of the mean imputation over `models`, plus its FP blend."""
     from .adapt import EnsembleImputer
 
-    _, val_loader, test_loader = make_loaders(*splits, cfg.batch_size, cfg.num_workers)
+    _, val_loader, test_loader = make_loaders(
+        splits[0], splits[1], splits[2], cfg.batch_size, cfg.num_workers
+    )
     ensemble = EnsembleImputer(models)
     out = {"test": evaluate(ensemble, test_loader, scaler, cfg, device, dataset_names)}
     if cfg.blend_fp:
@@ -230,7 +233,15 @@ def score_ensemble(models, splits, scaler, cfg: TrainConfig, device: str,
 
 
 @torch.no_grad()
-def evaluate(model, loader, scaler, cfg: TrainConfig, device: str, dataset_names=None) -> dict:
+def evaluate(
+    model,
+    loader,
+    scaler,
+    cfg: TrainConfig,
+    device: str,
+    dataset_names=None,
+    source_model=None,
+) -> dict:
     """Impute the loader's windows and score on the eval mask, in original units."""
     model.eval()
     joint = isinstance(scaler, (list, tuple))
@@ -244,10 +255,15 @@ def evaluate(model, loader, scaler, cfg: TrainConfig, device: str, dataset_names
         positions = batch.get("channel_positions")
         positions = None if positions is None else positions.to(device)
         if cfg.architecture == "channel-token":
+            if source_model is None:
+                raise ValueError(
+                    "channel-token evaluation requires the configured GiFlow source model"
+                )
+            source = source_model.source_sample(x_true * cond, cond, node_mask)
             pred = model.impute(
                 x_true, cond, n_steps=cfg.euler_steps,
                 timestamps=_timestamps(batch, device), node_mask=node_mask,
-                positions=positions,
+                positions=positions, source=source,
             )
         else:
             pred = model.impute(
@@ -357,56 +373,73 @@ def fit(
 
     train_ds, val_ds, test_ds = splits
     train_loader, val_loader, test_loader = make_loaders(
-        train_ds, val_ds, test_ds, cfg.batch_size, cfg.num_workers
+        train_ds, val_ds, test_ds, cfg.batch_size, cfg.num_workers, seed=cfg.seed
     )
 
+    def make_source_model():
+        return GiFlow(
+            adj_s=adj_s,
+            lap_s=lap_s,
+            lap_t=lap_t,
+            adj_s_norm=adj_s_norm,
+            adj_t_norm=adj_t_norm,
+            hidden=cfg.hidden,
+            emb_dim=cfg.emb_dim,
+            n_mp_layers=cfg.n_mp_layers,
+            k_hops=cfg.k_hops,
+            dropout=cfg.dropout,
+            tau_s=cfg.tau_s_init,
+            tau_t=cfg.tau_t_init,
+            prior_mode=cfg.prior_mode,
+            prior_order=cfg.prior_order,
+            learn_spatial_prior=cfg.learn_spatial_prior,
+            learn_temporal_prior=cfg.learn_temporal_prior,
+            prior_renormalize=cfg.prior_renormalize,
+            prior_source=cfg.prior_source,
+            spline_positions=spline_positions,
+            cov_matrix=cov_matrix,
+            max_tau=cfg.max_tau,
+            min_tau_s=cfg.min_tau_s,
+            min_tau_t=cfg.min_tau_t,
+            gaussian_prior=cfg.gaussian_prior,
+            max_len=max(
+                512,
+                train_ds.window if hasattr(train_ds, "window")
+                else train_ds.datasets[0].window,
+            ),
+            n_timestamp_classes=n_timestamp_classes,
+            use_spatial_attention=cfg.use_spatial_attention,
+            use_temporal_attention=cfg.use_temporal_attention,
+            use_propagation=cfg.use_propagation,
+            clamp_observed_each_step=cfg.clamp_observed_each_step,
+            use_srg_guidance=cfg.use_srg_guidance,
+            srg_lambda_res=cfg.srg_lambda_res,
+            srg_lambda_smm=cfg.srg_lambda_smm,
+        )
+
     if cfg.architecture == "channel-token":
-        from .models.channel_token import ChannelTokenFlow
+        if cfg.hidden % cfg.token_heads or cfg.hidden // cfg.token_heads < 8:
+            raise ValueError(
+                "channel-token requires hidden to be divisible by token_heads "
+                "and at least 8 features per head"
+            )
+        datasets = getattr(train_ds, "datasets", [train_ds])
+        for dataset in datasets:
+            if not len(dataset) or "channel_positions" not in dataset[0]:
+                raise ValueError(
+                    "channel-token architecture requires 3D coordinates for every EEG dataset"
+                )
         model = ChannelTokenFlow(
             patch_size=cfg.token_patch_size,
             hidden=cfg.hidden,
             layers=cfg.n_mp_layers,
-            heads=max(1, cfg.emb_dim // 8),
+            heads=cfg.token_heads,
             dropout=cfg.dropout,
-        )
-    else:
-        model = GiFlow(
-        adj_s=adj_s,
-        lap_s=lap_s,
-        lap_t=lap_t,
-        adj_s_norm=adj_s_norm,
-        adj_t_norm=adj_t_norm,
-        hidden=cfg.hidden,
-        emb_dim=cfg.emb_dim,
-        n_mp_layers=cfg.n_mp_layers,
-        k_hops=cfg.k_hops,
-        dropout=cfg.dropout,
-        tau_s=cfg.tau_s_init,
-        tau_t=cfg.tau_t_init,
-        prior_mode=cfg.prior_mode,
-        prior_order=cfg.prior_order,
-        learn_spatial_prior=cfg.learn_spatial_prior,
-        learn_temporal_prior=cfg.learn_temporal_prior,
-        prior_renormalize=cfg.prior_renormalize,
-        prior_source=cfg.prior_source,
-        spline_positions=spline_positions,
-        cov_matrix=cov_matrix,
-        max_tau=cfg.max_tau,
-        min_tau_s=cfg.min_tau_s,
-        min_tau_t=cfg.min_tau_t,
-        gaussian_prior=cfg.gaussian_prior,
-        max_len=max(
-            512, train_ds.window if hasattr(train_ds, "window") else train_ds.datasets[0].window
-        ),
-        n_timestamp_classes=n_timestamp_classes,
-        use_spatial_attention=cfg.use_spatial_attention,
-        use_temporal_attention=cfg.use_temporal_attention,
-        use_propagation=cfg.use_propagation,
-        clamp_observed_each_step=cfg.clamp_observed_each_step,
-        use_srg_guidance=cfg.use_srg_guidance,
-        srg_lambda_res=cfg.srg_lambda_res,
-        srg_lambda_smm=cfg.srg_lambda_smm,
         ).to(device)
+        source_model = make_source_model().to(device)
+    else:
+        model = make_source_model().to(device)
+        source_model = model
         model.regression = cfg.regression_control
 
     history = {
@@ -415,15 +448,16 @@ def fit(
     }
 
     # ---------------------------------------------------------- Stage 1: tau
-    if cfg.architecture != "channel-token" and not cfg.gaussian_prior:
+    if not cfg.gaussian_prior:
         tau_loader, _, _ = make_loaders(
-            train_ds, val_ds, test_ds, cfg.tau_batch_size, cfg.num_workers
+            train_ds, val_ds, test_ds, cfg.tau_batch_size, cfg.num_workers,
+            seed=cfg.seed,
         )
         if verbose:
             print("[stage 1] optimising filtering factors (Problem 5)")
         t0 = time.time()
         tau_res = optimize_filtering_factors(
-            model.prior,
+            source_model.prior,
             tau_loader,
             alpha_tau=cfg.alpha_tau,
             epochs=cfg.tau_epochs,
@@ -439,25 +473,33 @@ def fit(
                 % (tau_res["seconds"], tau_res["tau_s"], tau_res["tau_t"])
             )
     # freeze the factors for training and inference
-    if cfg.architecture != "channel-token":
+    if cfg.architecture == "channel-token":
+        for p in source_model.prior.parameters():
+            p.requires_grad_(False)
+    else:
         for p in model.prior.parameters():
             p.requires_grad_(False)
-    if cfg.architecture != "channel-token" and cfg.prior_source == "mix":
+    if cfg.prior_source == "mix":
         if verbose:
             print("[stage 1b] fitting per-electrode source mixture (%s)"
-              % " / ".join(model.mix_sources))
+              % " / ".join(source_model.mix_sources))
         mix_loader, _, _ = make_loaders(
-            train_ds, val_ds, test_ds, cfg.tau_batch_size, cfg.num_workers
+            train_ds, val_ds, test_ds, cfg.tau_batch_size, cfg.num_workers,
+            seed=cfg.seed,
         )
         mix_gen = torch.Generator(device=device).manual_seed(cfg.seed + 1)
         mix_res = optimize_source_mixture(
-            model, mix_loader, cfg, device, generator=mix_gen, verbose=verbose
+            source_model, mix_loader, cfg, device, generator=mix_gen, verbose=verbose
         )
-        model.mix_logits.requires_grad_(False)
+        source_model.mix_logits.requires_grad_(False)
         history["source_mixture"] = mix_res
         if verbose:
             print("[stage 1b] mean weights %s" % {
                 k: round(v, 3) for k, v in mix_res["mean_weights"].items()})
+    if cfg.architecture == "channel-token":
+        source_model.eval()
+        for p in source_model.parameters():
+                p.requires_grad_(False)
 
     # ------------------------------------------- transport cost (Theorem 3.2)
     if cfg.architecture != "channel-token":
@@ -486,12 +528,14 @@ def fit(
     gen = torch.Generator(device=device).manual_seed(cfg.seed)
     ckpt = out_dir / "best.pt"
     t_start = time.time()
+    flow_gen = torch.Generator(device=device).manual_seed(cfg.seed + 2)
 
     def validate(epoch, step):
         nonlocal best, bad
         val = evaluate(
             ema.module(), val_loader, scaler, cfg, device,
             dataset_names=history.get("dataset_names"),
+            source_model=source_model if cfg.architecture == "channel-token" else None,
         )
         if val["nmse"] < best["nmse"] - 1e-6:
             best = {"nmse": val["nmse"], "epoch": epoch, "step": step}
@@ -517,38 +561,34 @@ def fit(
             obs = batch["observed_mask"].to(device)
             cond_full = batch["cond_mask"].to(device)
             node_mask = batch["node_mask"].to(device)
-            # Hide random entries; channel-token training uses patch-level targets.
-            if cfg.architecture == "channel-token":
-                target = random_token_subset_mask(
-                    cond_full,
-                    cfg.token_patch_size,
-                    rho_range=cfg.train_token_rho_range,
-                    channel_drop_prob=cfg.train_channel_drop_prob,
-                    generator=gen,
-                )
-                cond = cond_full - target
-            else:
-                cond = random_subset_mask(
-                    cond_full,
-                    cfg.train_keep_range,
-                    channel_drop_prob=cfg.train_channel_drop_prob,
-                    generator=gen,
-                )
-                if cfg.train_layout_prob > 0:
-                    # "mask" keeps the eval layout even when the eval entries are revealed
-                    layout = batch["mask"].to(device) * cond_full
-                    pick = (torch.rand(cond.shape[0], 1, 1, device=device)
-                            < cfg.train_layout_prob).float()
-                    cond = pick * layout + (1.0 - pick) * cond
-                target = cond_full - cond
+            cond = random_subset_mask(
+                cond_full,
+                cfg.train_keep_range,
+                channel_drop_prob=cfg.train_channel_drop_prob,
+                generator=gen,
+            )
+            if cfg.train_layout_prob > 0:
+                # "mask" keeps the eval layout even when the eval entries are revealed
+                layout = batch["mask"].to(device) * cond_full
+                pick = (torch.rand(cond.shape[0], 1, 1, device=device, generator=gen)
+                        < cfg.train_layout_prob).float()
+                cond = pick * layout + (1.0 - pick) * cond
+            target = cond_full - cond
             if float(target.sum()) == 0:
                 target = cond_full
             positions = batch.get("channel_positions")
             positions = None if positions is None else positions.to(device)
-            if cfg.architecture == "channel-token":
+            if isinstance(model, ChannelTokenFlow):
+                with torch.no_grad():
+                    source = source_model.source_sample(
+                        x_true * cond, cond, node_mask
+                    )
                 loss, components = model.loss(
                     x_true, cond, target, positions=positions,
                     node_mask=node_mask, return_components=True,
+                    source=source,
+                    preservation_weight=cfg.preservation_weight,
+                    generator=flow_gen,
                 )
             else:
                 loss, components = model.loss(
@@ -556,6 +596,7 @@ def fit(
                     _timestamps(batch, device),
                     preservation_weight=cfg.preservation_weight,
                     return_components=True, node_mask=node_mask,
+                    generator=flow_gen,
                 )
             opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -626,6 +667,7 @@ def fit(
     test = evaluate(
         eval_model, test_loader, scaler, cfg, device,
         dataset_names=history.get("dataset_names"),
+        source_model=source_model if cfg.architecture == "channel-token" else None,
     )
     history["test"] = test
     history["test_seconds"] = time.time() - t0

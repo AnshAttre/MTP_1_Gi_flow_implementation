@@ -304,6 +304,7 @@ class GiFlow(nn.Module):
         preservation_weight: float = 0.1,
         return_components: bool = False,
         node_mask: torch.Tensor | None = None,
+        generator: torch.Generator | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """x_true: (B,N,R) ground truth (only trusted where target_mask/cond_mask are 1).
         cond_mask: entries visible to the model. target_mask: entries scored.
@@ -318,7 +319,7 @@ class GiFlow(nn.Module):
         if self.regression:
             t = torch.zeros(b, device=x_true.device)
         else:
-            t = torch.rand(b, device=x_true.device)
+            t = torch.rand(b, device=x_true.device, generator=generator)
         t_b = t.view(b, 1, 1)
         x_t = (1.0 - t_b) * x0 + t_b * x_true
         u_t = x_true - x0                                  # Eq. (10)
